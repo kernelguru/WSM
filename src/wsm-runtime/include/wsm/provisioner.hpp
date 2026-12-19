@@ -114,6 +114,7 @@ private:
     // How many times longer setup's waits are: 4 where the runtime is emulated (arm64 PCs, TCG),
     // which boots and installs macOS several times slower than WHPX; 1 otherwise.
     int slow_ = 1;
+    bool install_interrupted_ = false;            // step_wait_first_boot found the guest back in Recovery
     // How many times slower Recovery Terminal typing is paced: raised when a typed command
     // arrived garbled (keystrokes lost to a guest that polled the keyboard late, #170).
     int type_pace_ = 1;
