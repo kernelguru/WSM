@@ -167,6 +167,37 @@ RecoveryLanguagePicker find_recovery_language_picker(const uint8_t* rgb, int wid
     return {};
 }
 
+// The window is 480 pt wide and centred, but how high it stands depends on the resolution: 193 px to
+// the first icon at 1696x962, 312 at 2560x1440. So look at every height for its four 52 pt icons,
+// 92 pt apart, between its plain margins.
+bool recovery_window_visible(const uint8_t* rgb, int width, int height) {
+    if (!rgb) return false;
+    for (const int dpi : {1, 2}) {
+        if (width < 560 * dpi || height < 450 * dpi) break;
+        for (int top = 0; top + 385 * dpi < height; ++top) {
+            // The share of an area's pixels, in points from the middle and the first icon's top, that match.
+            const auto share = [&](int x0, int y0, int x1, int y1, auto matches) {
+                int hit = 0, n = 0;
+                for (int y = y0; y < y1; y += 4)
+                    for (int x = x0; x < x1; x += 4, ++n) {
+                        const uint8_t* p = rgb + (static_cast<size_t>(top + y * dpi) * width + width / 2 + x * dpi) * 3;
+                        if (matches(p[0], p[1], p[2])) ++hit;
+                    }
+                return static_cast<double>(hit) / n;
+            };
+            const auto plain = [](int r, int g, int b) { return r >= 26 && r <= 34 && std::abs(r - g) < 4 && std::abs(g - b) < 4; };
+            const auto row = [](int r, int g, int b) { return r < 60 && std::abs(r - g) < 5 && std::abs(g - b) < 5; };
+            const auto icon = [](int r, int g, int b) { return std::max({r, g, b}) > 100; };
+            if (share(-236, 0, -222, 380, plain) < 0.95 || share(222, 0, 236, 380, plain) < 0.95) continue;
+            bool rows = true;
+            for (int i = 0; i < 4 && rows; ++i)
+                rows = share(-196, i * 92 + 4, -152, i * 92 + 46, icon) > 0.55 && share(-196, i * 92 + 56, -152, i * 92 + 86, row) > 0.95;
+            if (rows) return true;
+        }
+    }
+    return false;
+}
+
 SetupAssistantAction recognize_setup_assistant(const uint8_t* rgb, int width, int height) {
     if (!rgb || width < 160 || height < 90) return {};
     constexpr double kMaxError = 1.5;

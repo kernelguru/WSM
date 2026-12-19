@@ -786,6 +786,7 @@ bool Provisioner::step_install() {
 }
 
 bool Provisioner::step_wait_first_boot() {
+    install_interrupted_ = false;
     // startosinstall prepares, then restarts into the installer, which restarts several more
     // times. Progress is tracked by the disk's growth; completion is the first macOS boot that
     // stays up with the disk quiet.
@@ -806,6 +807,7 @@ bool Provisioner::step_wait_first_boot() {
     // boot from a running install: 10 minutes instead of 45.
     const int dark_limit = (disk_bytes() >= 36000000000ull ? 10 * 60 : 45 * 60) * slow_;
     DarkFirstBoot dark;             // the screen has stayed dark (< 5 % lit) with the disk quiet since
+    BackInRecovery recovery;        // Recovery's own screen has been up with the disk quiet since
     for (int t = 0; t < 4 * 3600 * slow_;) {
         if (!first_poll) {
             const int interval = t < 180 ? 5 : 10;
@@ -854,6 +856,17 @@ bool Provisioner::step_wait_first_boot() {
                 std::error_code ec;
                 fs::remove(vm_dir_ + "\\wsm-installing", ec);
                 return true;
+            }
+            // A VM that restarts at the wrong moment comes back in Recovery, where nothing installs any
+            // more: setup waited there up to 4 hours (#294, #239). startosinstall runs in Terminal,
+            // which hides Recovery's window, so these two screens mean it isn't running.
+            if (recovery.update(recovery_window_visible(frame.data(), frame_w, frame_h) ||
+                                find_recovery_language_picker(frame.data(), frame_w, frame_h).visible, t, size_now, 120 * slow_)) {
+                log("the installation stopped: macOS restarted into Recovery");
+                std::error_code ec;
+                fs::remove(vm_dir_ + "\\wsm-installing", ec);
+                install_interrupted_ = true;
+                return false;
             }
             // Every 5 minutes, what the install is doing: the 92 % reports only ever had "took
             // longer than 4 hours", with no way to tell a slow install from a guest that stopped.
@@ -1754,18 +1767,26 @@ void Provisioner::run() {
             return;
         }
     }
-    if (fs::exists(vm_dir_ + "\\wsm-installing")) {
-        set(ProvState::Installing, 58, "Continuing macOS installation", "Using the installation already on this disk");
-    } else {
-        bool already_at_setup = false;
-        if (!step_boot_recovery(&already_at_setup)) return;
-        if (already_at_setup) {
-            if (step_first_boot_setup()) step_finish();
+    for (int attempt = 0;; ++attempt) {
+        if (fs::exists(vm_dir_ + "\\wsm-installing")) {
+            set(ProvState::Installing, 58, "Continuing macOS installation", "Using the installation already on this disk");
+        } else {
+            bool already_at_setup = false;
+            if (!step_boot_recovery(&already_at_setup)) return;
+            if (already_at_setup) {
+                if (step_first_boot_setup()) step_finish();
+                return;
+            }
+            if (!step_install()) return;
+        }
+        if (step_wait_first_boot()) break;
+        if (!install_interrupted_) return;
+        if (attempt == 2) {
+            fail("macOS kept restarting into Recovery instead of installing. Save a diagnostic report. Your downloaded installer is kept.");
             return;
         }
-        if (!step_install()) return;
+        log("starting the installation again");
     }
-    if (!step_wait_first_boot()) return;
     if (!step_first_boot_setup()) return;
     step_finish();
 }
