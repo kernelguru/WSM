@@ -1,0 +1,122 @@
+name: Fork release
+
+# Builds WSM-Setup-<version>.exe for this fork and publishes it as a GitHub release when a tag
+# v<version> is pushed. WSM's own programs, WSM Manager and the guest scripts are built from this
+# commit; QEMU, reims-ctl and the GPU files come unchanged from the official installer named by
+# BASE_VERSION, since building those needs the full toolchain of packaging\build-release.ps1.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BASE_VERSION: '0.2.8'
+
+jobs:
+  release:
+    name: Build and publish installer
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $m = Select-String -Path src/wsm-runtime/include/wsm/version.hpp -Pattern 'kWsmVersion = "([^"]+)"'
+          $version = $m.Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match kWsmVersion $version"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Obtain pinned WebView2 SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '1.0.4370.26'
+          $url = "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/$version/microsoft.web.webview2.$version.nupkg"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP/webview2.zip"
+          Expand-Archive -LiteralPath "$env:RUNNER_TEMP/webview2.zip" -DestinationPath third_party/webview2
+      - name: Configure
+        run: cmake -S . -B build/rel -G "Visual Studio 17 2022" -A x64
+      - name: Build native targets
+        run: cmake --build build/rel --config Release --parallel
+      - name: Run headless tests
+        run: ctest --test-dir build/rel -C Release --output-on-failure -R "^(wsm_app_sync_tests|wsm_child_process_tests|wsm_qmp_input_tests|wsm_qmp_inheritance_tests|wsm_runtime_storage_tests|wsm_macos27_tests|wsm_graphics_fallback_tests|wsm_webdav_tests|wsm_host_timezone_tests)$"
+      - name: Install the official base release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = "$env:RUNNER_TEMP\WSM-Setup-$env:BASE_VERSION.exe"
+          Invoke-WebRequest -Uri "https://github.com/mxhm11cr/WSM/releases/download/v$env:BASE_VERSION/WSM-Setup-$env:BASE_VERSION.exe" -OutFile $setup
+          $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=$env:RUNNER_TEMP\wsm-base", "/LOG=$env:RUNNER_TEMP\base-install.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\base-install.log" -Tail 40; throw "base install failed ($($p.ExitCode))" }
+          if (-not (Test-Path "$env:RUNNER_TEMP\wsm-base\runtime\reims-ctl\qemu\current\bin\qemu-system-x86_64.exe")) { throw 'base install has no QEMU' }
+      - name: Stage the package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.ver.outputs.version }}'
+          $stage = "dist\WSM-$version-win64"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & robocopy "$env:RUNNER_TEMP\wsm-base" $stage /E /NFL /NDL /NJH /NJS /NP /XF 'unins*.*' | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "copy of the base failed ($LASTEXITCODE)" }
+          foreach ($exe in 'wsm.exe', 'wsmd.exe', 'WsmManager.exe', 'wsmlaunch.exe') {
+            $built = Get-ChildItem build/rel/bin -Recurse -Filter $exe | Select-Object -First 1
+            if (-not $built) { throw "missing built $exe" }
+            Copy-Item $built.FullName "$stage\bin\$exe" -Force
+            Write-Host "bin\$exe <- $($built.FullName)"
+          }
+          $copies = [ordered]@{ 'src\wsm-manager' = 'ui'; 'src\wsm-guest\agent' = 'src\wsm-guest\agent'; 'src\wsm-guest\provision' = 'src\wsm-guest\provision'; 'src\wsm-guest\macos27' = 'src\wsm-guest\macos27' }
+          foreach ($from in $copies.Keys) {
+            & robocopy $from (Join-Path $stage $copies[$from]) /MIR /NFL /NDL /NJH /NJS /NP | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "copy failed: $from" }
+          }
+          $leaks = Get-ChildItem $stage -Recurse -Force | Where-Object {
+            $_.FullName -match '\\(webview2|EBWebView|vms|installers|base|snapshots)(\\|$)' -or
+            $_.Name -in @('apps.json', 'id_ed25519', 'id_ed25519.pub', 'password', 'runtime-ready.json', 'license-acceptance.json', 'recent-apps.txt') -or
+            $_.Extension -in @('.qcow2', '.img', '.dmg')
+          }
+          if ($leaks) { $leaks | ForEach-Object { Write-Host "  leak: $($_.FullName)" }; throw 'the package contains files from the build machine' }
+          $size = (Get-ChildItem $stage -Recurse -File | Measure-Object Length -Sum).Sum
+          Write-Host ("Staged {0} ({1:N0} MB)" -f $stage, ($size / 1MB))
+          $global:LASTEXITCODE = 0   # robocopy's 1 means "files copied"
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.ver.outputs.version }}'
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          & $iscc "/DMyAppVersion=$version" packaging\wsm-setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          $exe = "dist\WSM-Setup-$version.exe"
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower() + "  WSM-Setup-$version.exe" | Set-Content -Encoding ascii "dist\WSM-Setup-$version.exe.sha256"
+          Get-Content "dist\WSM-Setup-$version.exe.sha256"
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: WSM-Setup-${{ steps.ver.outputs.version }}
+          path: dist/WSM-Setup-${{ steps.ver.outputs.version }}.exe*
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.ver.outputs.version }}'
+          $notes = "docs\RELEASE-$version.md"
+          $ghArgs = @('release', 'create', "v$version", "dist\WSM-Setup-$version.exe", "dist\WSM-Setup-$version.exe.sha256", '--repo', $env:GITHUB_REPOSITORY, '--title', "WSM $version")
+          if (Test-Path $notes) { $ghArgs += @('--notes-file', $notes) } else { $ghArgs += @('--notes', "WSM $version") }
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) { throw 'release failed' }
