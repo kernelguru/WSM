@@ -1,13 +1,13 @@
 name: Fork release
 
-# Builds WSM-Setup-<version>.exe for this fork and publishes it as a GitHub release when a tag
-# v<version> is pushed. WSM's own programs, WSM Manager and the guest scripts are built from this
-# commit; QEMU, reims-ctl and the GPU files come unchanged from the official installer named by
+# Builds WSM-Setup-<version>.exe for this fork when a pre-release with the tag v<version> is
+# created (drafts trigger no workflows), attaches it to that release and turns it into the latest
+# release. WSM's own programs, WSM Manager and the guest scripts are built from this commit; QEMU, reims-ctl and the GPU files come unchanged from the official installer named by
 # BASE_VERSION, since building those needs the full toolchain of packaging\build-release.ps1.
 
 on:
-  push:
-    tags: ['v*']
+  release:
+    types: [created]
   workflow_dispatch:
 
 permissions:
@@ -33,9 +33,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $m = Select-String -Path src/wsm-runtime/include/wsm/version.hpp -Pattern 'kWsmVersion = "([^"]+)"'
           $version = $m.Matches[0].Groups[1].Value
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
-            throw "Tag $env:GITHUB_REF_NAME does not match kWsmVersion $version"
-          }
+          $tag = '${{ github.event.release.tag_name }}'
+          if ($tag -and $tag -ne "v$version") { throw "Release tag $tag does not match kWsmVersion $version" }
           "version=$version" >> $env:GITHUB_OUTPUT
       - name: Obtain pinned WebView2 SDK
         shell: pwsh
@@ -108,15 +107,18 @@ jobs:
           name: WSM-Setup-${{ steps.ver.outputs.version }}
           path: dist/WSM-Setup-${{ steps.ver.outputs.version }}.exe*
       - name: Publish release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'release'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $version = '${{ steps.ver.outputs.version }}'
+          $tag = '${{ github.event.release.tag_name }}'
+          gh release upload $tag "dist\WSM-Setup-$version.exe" "dist\WSM-Setup-$version.exe.sha256" --repo $env:GITHUB_REPOSITORY --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'upload failed' }
           $notes = "docs\RELEASE-$version.md"
-          $ghArgs = @('release', 'create', "v$version", "dist\WSM-Setup-$version.exe", "dist\WSM-Setup-$version.exe.sha256", '--repo', $env:GITHUB_REPOSITORY, '--title', "WSM $version")
-          if (Test-Path $notes) { $ghArgs += @('--notes-file', $notes) } else { $ghArgs += @('--notes', "WSM $version") }
+          $ghArgs = @('release', 'edit', $tag, '--repo', $env:GITHUB_REPOSITORY, '--title', "WSM $version", '--prerelease=false', '--latest')
+          if (Test-Path $notes) { $ghArgs += @('--notes-file', $notes) }
           & gh @ghArgs
-          if ($LASTEXITCODE -ne 0) { throw 'release failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'publishing the release failed' }
